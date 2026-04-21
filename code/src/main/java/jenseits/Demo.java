@@ -83,9 +83,9 @@ public class Demo {
 
         // Combined Benchmarks:
         if (createBenchmarks) {
-            int[] H = new int[]{1_000};
-            int[] A = new int[]{5 };
-            int[] i = new int[]{1};
+            int[] H = new int[]{1_000, 10_000, 100_000, 1_000_000};
+            int[] A = new int[]{5, 10, 15, 20};
+            int[] i = new int[]{1, 2, 3, 4};
 
             List<Benchmark> benchmarks = db.runCombinedBenchmarks(H, A, i, "benchmark_index_usage.csv");
             printAndExportCSV("benchmark.csv", benchmarks);
