@@ -1,4 +1,15 @@
-.idea
+*.idea
+
+#Latex
+*.aux
+*.nav
+*.toc
+*.pyg
+*.snm
+*.vrb
+*.log
+*.out
+_minted*
 
 # Compiled class file
 *.class

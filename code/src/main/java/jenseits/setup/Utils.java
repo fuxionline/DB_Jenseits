@@ -12,7 +12,7 @@ import java.sql.*;
 import java.util.List;
 
 public class Utils {
-    public static void exportBenchmarksToCsv(List<Benchmark> benchmarks, Path outputPath) throws IOException {
+    public static void exportBenchmarksToCsv(List<Benchmark> benchmarks, Path outputPath, Benchmark.ExportVariant variant) throws IOException {
         Path parent = outputPath.getParent();
         if (parent != null) {
             Files.createDirectories(parent);
@@ -25,35 +25,37 @@ public class Utils {
                 StandardOpenOption.TRUNCATE_EXISTING,
                 StandardOpenOption.WRITE
         )) {
-            writer.write(Benchmark.csvHeader());
+            writer.write(Benchmark.csvHeader(variant));
             writer.newLine();
 
             for (Benchmark benchmark : benchmarks) {
-                writer.write(benchmark.toCsvRow());
+                writer.write(benchmark.toCsvRow(variant));
                 writer.newLine();
             }
         }
     }
 
-    public static String getTableHead() {
+    public static String getTableHead(Benchmark.ExportVariant variant) {
+        boolean indexed = variant == Benchmark.ExportVariant.INDEXED;
         StringBuilder tableHead = new StringBuilder();
 
-        tableHead.append("|").append("-".repeat(17)).append("|").append("-".repeat(11)).append("|").append("-".repeat(6)).append("|").append("-".repeat(8)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(11)).append("|").append("-".repeat(11)).append("|");
+        tableHead.append("|").append("-".repeat(17)).append("|").append("-".repeat(11)).append("|").append("-".repeat(6)).append("|").append("-".repeat(8)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(11)).append("|").append("-".repeat(17)).append("|");
         tableHead.append("\n");
-        tableHead.append(String.format("| %15s | %9s | %4s | %6s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %8s | %9s | %9s |", "Benchmark", "H", "A", "S", "Q1 H", "Q1 V", "Q1 Vopt", "Q1 API", "Q1 APIo", "Q2 H", "Q2 V", "Q2 Vopt", "Q2 API", "Q2 APIo", "Storage H", "Storage V"));
+        tableHead.append(String.format("| %15s | %9s | %4s | %6s | %8s | %8s | %8s | %8s | %8s | %8s | %9s | %15s |",
+                "Benchmark", "H", "A", "S", "Q1 H", "Q1 Vopt", "Q1 API", "Q2 H", "Q2 Vopt", "Q2 API", "Storage H", indexed ? "Storage V idx" : "Storage V"));
         tableHead.append("\n");
-        tableHead.append("|").append("-".repeat(17)).append("|").append("-".repeat(11)).append("|").append("-".repeat(6)).append("|").append("-".repeat(8)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(11)).append("|").append("-".repeat(11)).append("|");
+        tableHead.append("|").append("-".repeat(17)).append("|").append("-".repeat(11)).append("|").append("-".repeat(6)).append("|").append("-".repeat(8)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(10)).append("|").append("-".repeat(11)).append("|").append("-".repeat(17)).append("|");
         return tableHead.toString();
     }
 
-    public static void printAndExportCSV(String path, List<Benchmark> benchmarks) throws IOException {
-        System.out.println(getTableHead());
+    public static void printAndExportCSV(String path, List<Benchmark> benchmarks, Benchmark.ExportVariant variant) throws IOException {
+        System.out.println(getTableHead(variant));
         for (Benchmark b : benchmarks) {
-            System.out.println(b);
+            System.out.println(b.toTableRow(variant));
         }
 
         Path benchmarkCsvPath = Path.of(path);
-        exportBenchmarksToCsv(benchmarks, benchmarkCsvPath);
+        exportBenchmarksToCsv(benchmarks, benchmarkCsvPath, variant);
         System.out.printf("Exported benchmark CSV to %s%n", benchmarkCsvPath.toAbsolutePath());
     }
 
@@ -218,6 +220,17 @@ public class Utils {
         String sql = "SELECT COALESCE(pg_total_relation_size(to_regclass(?)), 0)";
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, qualifiedRelationName); // e.g. public.h, public.v_str
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getLong(1);
+            }
+        }
+    }
+
+    public static long relationDataSizeBytes(Connection conn, String qualifiedRelationName) throws SQLException {
+        String sql = "SELECT COALESCE(pg_relation_size(to_regclass(?)), 0)";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, qualifiedRelationName);
             try (ResultSet rs = ps.executeQuery()) {
                 rs.next();
                 return rs.getLong(1);

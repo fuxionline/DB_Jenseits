@@ -438,6 +438,9 @@ public class Jenseits01 {
         stmt.execute(String.format(
                 "CREATE INDEX IF NOT EXISTS idx_%s_int_oid_key ON %s_int (oid, key)",
                 vTable, vTable));
+        stmt.execute(String.format(
+                "CREATE INDEX IF NOT EXISTS idx_%s_null_oid_key ON %s_null (oid, key)",
+        vTable, vTable));
 
         // Filter key + value -> oid (query2 vertical)
         stmt.execute(String.format(
@@ -445,6 +448,9 @@ public class Jenseits01 {
                 vTable, vTable));
         stmt.execute(String.format(
                 "CREATE INDEX IF NOT EXISTS idx_%s_int_key_value_oid ON %s_int (key, value, oid)",
+                vTable, vTable));
+        stmt.execute(String.format(
+                "CREATE INDEX IF NOT EXISTS idx_%s_null_key_value_oid ON %s_null (key, value, oid)",
                 vTable, vTable));
 
         // ANALYZE to update statistics after creating indexes
@@ -460,6 +466,18 @@ public class Jenseits01 {
         stmt.execute(String.format("CLUSTER %s_str USING idx_%s_str_key_value_oid", tableName, tableName));
         stmt.execute(String.format("CLUSTER %s_int USING idx_%s_int_key_value_oid", tableName, tableName));
         conn.commit();
+    }
+
+    private long verticalStorageBytes(String vTable) throws SQLException {
+        return relationSizeBytes(this.conn, "public." + vTable + "_str")
+                + relationSizeBytes(this.conn, "public." + vTable + "_int")
+                + relationSizeBytes(this.conn, "public." + vTable + "_null");
+    }
+
+    private long verticalStorageBytesNoIndex(String vTable) throws SQLException {
+        return relationDataSizeBytes(this.conn, "public." + vTable + "_str")
+                + relationDataSizeBytes(this.conn, "public." + vTable + "_int")
+                + relationDataSizeBytes(this.conn, "public." + vTable + "_null");
     }
 
     public List<Benchmark> runCombinedBenchmarks(
@@ -482,19 +500,7 @@ public class Jenseits01 {
                 for (int m : i) {
                     Benchmark b = new Benchmark(k, l, m);
                     System.out.println(String.format("Running Combined Benchmark %2d / %2d", current_benchmark, num_benchmarks));
-
-                    this.runBenchmark(b, 1, false, false);
-                    double qps_q1_h = b.qps_q1_h;
-                    double qps_q2_h = b.qps_q2_h;
-
-                    this.runBenchmark(b, 1, true, true, indexUsageCsvPath, b.benchmarkName, "v_optimized_index");
-                    b.qps_q1_h = qps_q1_h;
-                    b.qps_q2_h = qps_q2_h;
-
-                    this.runApiBenchmark(b, 1, true, false, indexUsageCsvPath, "api_index");
-
-                    this.runApiBenchmark(b, 1, true, true, indexUsageCsvPath, "api_index_cluster");
-
+                    this.runCombinedBenchmark(b, 1, indexUsageCsvPath);
                     benchmarks.add(b);
                     current_benchmark++;
                 }
@@ -504,165 +510,152 @@ public class Jenseits01 {
         return benchmarks;
     }
 
-    public void runBenchmark(Benchmark b, int duration, boolean useIndex, boolean useOptimisedV2H){
-        try {
-            runBenchmark(b, duration, useIndex, useOptimisedV2H, null, null, null);
-        } catch (SQLException | IOException e) {
-            throw new RuntimeException(e);
+    private void runCombinedBenchmark(
+            Benchmark b,
+            int duration,
+            String indexUsageCsvPath
+    ) throws SQLException, IOException {
+        System.out.printf("Running combined benchmark with H=%d, A=%d, S=%d (s=%.2f)\n", b.H, b.A, b.S, b.s);
+
+        boolean exportIndexUsage = indexUsageCsvPath != null && !indexUsageCsvPath.isBlank();
+        Random rand = new Random();
+        int maxAi = Math.max(1, (int) Math.round(b.H * b.s / 5));
+
+        String hTable = "h";
+        String vTable = "v";
+        String hViewOpt = "h_view_opt";
+
+        this.generate(b.H, b.s, b.A, hTable);
+        b.storage_h = relationSizeBytes(this.conn, "public." + hTable);
+        benchmarkHorizontalQueries(b, duration, hTable, maxAi, rand);
+
+        this.H2V(hTable, vTable);
+        b.storage_v = verticalStorageBytesNoIndex(vTable);
+
+        this.V2H_opt(vTable, hViewOpt);
+        this.createApiFunctions(vTable);
+
+        benchmarkOptimizedViewQueries(b, duration, hViewOpt, maxAi, rand, false);
+        benchmarkApiQueries(b, duration, maxAi, rand, false, exportIndexUsage, indexUsageCsvPath, "v_api_index");
+
+        this.createVerticalIndexes(vTable);
+        b.storage_v_index = verticalStorageBytes(vTable);
+
+        benchmarkOptimizedViewQueries(b, duration, hViewOpt, maxAi, rand, true);
+        benchmarkApiQueries(b, duration, maxAi, rand, true, exportIndexUsage, indexUsageCsvPath, "v_api_index");
+    }
+
+    private void benchmarkHorizontalQueries(
+            Benchmark b,
+            int duration,
+            String hTable,
+            int maxAi,
+            Random rand
+    ) throws SQLException {
+        long start = System.nanoTime();
+        double qpsQ1 = 0;
+        while (System.nanoTime() - start < 1_000_000_000L * duration) {
+            int oid = rand.nextInt(b.H) + 1;
+            Queries.query1(conn, oid, b.A + 1, hTable, false);
+            qpsQ1++;
+        }
+        b.qps_q1_h = qpsQ1 / duration;
+
+        start = System.nanoTime();
+        double qpsQ2 = 0;
+        while (System.nanoTime() - start < 1_000_000_000L * duration) {
+            int attribute = rand.nextInt(b.A) + 1;
+            Queries.query2(conn, attribute, randomAttributeValue(attribute, maxAi, rand), hTable, false);
+            qpsQ2++;
+        }
+        b.qps_q2_h = qpsQ2 / duration;
+    }
+
+    private void benchmarkOptimizedViewQueries(
+            Benchmark b,
+            int duration,
+            String hViewOpt,
+            int maxAi,
+            Random rand,
+            boolean indexed
+    ) throws SQLException {
+        long start = System.nanoTime();
+        double qpsQ1 = 0;
+        while (System.nanoTime() - start < 1_000_000_000L * duration) {
+            int oid = rand.nextInt(b.H) + 1;
+            Queries.query1(conn, oid, b.A + 1, hViewOpt, false);
+            qpsQ1++;
+        }
+
+        start = System.nanoTime();
+        double qpsQ2 = 0;
+        while (System.nanoTime() - start < 1_000_000_000L * duration) {
+            int attribute = rand.nextInt(b.A) + 1;
+            Queries.query2(conn, attribute, randomAttributeValue(attribute, maxAi, rand), hViewOpt, false);
+            qpsQ2++;
+        }
+
+        if (indexed) {
+            b.qps_q1_v_optimized_index = qpsQ1 / duration;
+            b.qps_q2_v_optimized_index = qpsQ2 / duration;
+        } else {
+            b.qps_q1_v_optimized_no_index = qpsQ1 / duration;
+            b.qps_q2_v_optimized_no_index = qpsQ2 / duration;
         }
     }
 
-    public void runBenchmark(
+    private void benchmarkApiQueries(
             Benchmark b,
             int duration,
-            boolean useIndex,
-            boolean useOptimisedV2H,
+            int maxAi,
+            Random rand,
+            boolean indexed,
+            boolean exportIndexUsage,
             String indexUsageCsvPath,
-            String benchmarkName,
-            String variant
+            String variantPrefix
     ) throws SQLException, IOException {
-        System.out.printf("Running benchmark with H=%d, A=%d, S=%d (s=%.2f)\n", b.H, b.A, b.S, b.s);
-        try {
-            boolean exportIndexUsage = indexUsageCsvPath != null && !indexUsageCsvPath.isBlank();
-            // Utils
-            Random rand = new Random();
-            int max_ai = Math.max(1, (int) Math.round(b.H * b.s/5));
-
-            // -------
-            // HORIZONTAL
-            // generate table for benchmark
-            String hTable = "h";
-            this.generate(b.H, b.s, b.A, hTable);
-
-            // get storage sizes for table
-            // NOTE: unquoted PostgreSQL identifiers are folded to lowercase
-            // String hTable = b.table_name.toLowerCase(Locale.ROOT);
-            b.storage_h = relationSizeBytes(this.conn, "public." + hTable);
-
-
-            // ### horizontal benchmarks ###
-            // System.out.println("Running queries for horizontal representation...");
-            long start = System.nanoTime();
-            double qps_q1_h = 0;
-            // run queries for 10 seconds
-            while(System.nanoTime() - start < 1_000_000_000L * duration) {
-                int oid = rand.nextInt(b.H) + 1;
-                int num_columns = b.A + 1;
-
-                Queries.query1(conn, oid, num_columns, hTable, false);
-                qps_q1_h++;
-            }
-            b.qps_q1_h = (qps_q1_h / duration);
-            // System.out.printf("avg QPS for query 1: %.2f\n", b.qps_q1_h);
-
-            start = System.nanoTime();
-            double qps_q2_h = 0;
-            while (System.nanoTime() - start < 1_000_000_000L * duration) {
-                int i = rand.nextInt(b.A) + 1;
-                String ai_value;
-                int ai_int_value = rand.nextInt(max_ai)+1;
-                // Annahme aus generate(): alle gerade Atribute integer, alle ungerade atribute string
-                if (i % 2 == 0) {
-                    // INTEGER
-                    ai_value = "" + ai_int_value;
-                } else {
-                    // STRING
-                    ai_value = "s" + ai_int_value;
-                }
-                Queries.query2(conn, i, ai_value, hTable ,false);
-                qps_q2_h++;
-            }
-            b.qps_q2_h = (qps_q2_h / duration);
-            // System.out.printf("avg QPS for query 2: %.2f\n", b.qps_q2_h);
-
-
-            // -------
-            // VERTICAL
-            // Create vertical representation for this benchmark table
-            String vTable = "v";
-            this.H2V(hTable, vTable);
-
-            if (useIndex) this.createVerticalIndexes(vTable);
-
-            // get storage sizes for vertical tables
-            // Sum all vertical parts; to_regclass() + COALESCE handles missing relations
-            b.storage_v =
-                    relationSizeBytes(this.conn, "public." + vTable + "_str") + relationSizeBytes(this.conn, "public." + vTable + "_int") +
-                            relationSizeBytes(this.conn, "public." + vTable + "_null");
-
-            // System.out.printf("storage_h=%d bytes, storage_v=%d bytes%n", b.storage_h, b.storage_v);
-
-            // ### vertical benchmarks ###
-            // System.out.println("Running queries for vertical representation...");
-
-
-            String h_view = "h_view";
-
-            if (useOptimisedV2H) {
-                this.V2H_opt(vTable, h_view);
-            } else {
-                this.V2H(vTable, h_view);
-            }
-
-            if (exportIndexUsage) {
-                resetPostgresIndexUsageStats(conn);
-            }
-            start = System.nanoTime();
-            double qps_q1_v = 0;
-            while(System.nanoTime() - start < 1_000_000_000L* duration) {
-                int oid = rand.nextInt(b.H) + 1;
-                int num_columns = b.A + 1;
-                Queries.query1(conn, oid, num_columns, h_view, false);
-                qps_q1_v++;
-            }
-            if (exportIndexUsage) {
-                appendPostgresIndexUsageStats(conn, indexUsageCsvPath, benchmarkName, variant + "_Q1");
-            }
-
-            // this.H2V(vTable + "_h", vTable);
-            if (useOptimisedV2H) {
-                b.qps_q1_v_optimized = (qps_q1_v / duration);
-            } else {
-                b.qps_q1_v = (qps_q1_v / duration);
-            }
-            //System.out.printf("avg QPS for query 1: %.2f\n", b.qps_q1_v);
-
-            // erst Zeit starten oder erst conversion?
-            // this.V2H(vTable, h_view);
-
-            if (exportIndexUsage) {
-                resetPostgresIndexUsageStats(conn);
-            }
-            start = System.nanoTime();
-            double qps_q2_v = 0;
-            while (System.nanoTime() - start < 1_000_000_000L* duration) {
-                int i = rand.nextInt(b.A) + 1;
-                String ai_value;
-                int ai_int_value = rand.nextInt(max_ai)+1;
-                // Annahme aus generate(): alle gerade Atribute integer, alle ungerade atribute string
-                if (i % 2 == 0) {
-                    // INTEGER
-                    ai_value = "" + ai_int_value;
-                } else {
-                    // STRING
-                    ai_value = "s" + ai_int_value;
-                }
-                Queries.query2(conn, i, ai_value , h_view, false);
-                qps_q2_v++;
-            }
-            if (exportIndexUsage) {
-                appendPostgresIndexUsageStats(conn, indexUsageCsvPath, benchmarkName, variant + "_Q2");
-            }
-
-            if (useOptimisedV2H) {
-                b.qps_q2_v_optimized = (qps_q2_v / duration);
-            } else {
-                b.qps_q2_v = (qps_q2_v / duration);
-            }
-
-        } catch (Exception e) {
-            throw new RuntimeException(e);
+        if (exportIndexUsage && indexed) {
+            resetPostgresIndexUsageStats(conn);
         }
+
+        long start = System.nanoTime();
+        double qpsQ1 = 0;
+        while (System.nanoTime() - start < 1_000_000_000L * duration) {
+            int oid = rand.nextInt(b.H) + 1;
+            Queries.query1_api(conn, oid, b.A + 1, false);
+            qpsQ1++;
+        }
+
+        if (exportIndexUsage && indexed) {
+            appendPostgresIndexUsageStats(conn, indexUsageCsvPath, b.benchmarkName, variantPrefix + "_Q1");
+            resetPostgresIndexUsageStats(conn);
+        }
+
+        start = System.nanoTime();
+        double qpsQ2 = 0;
+        while (System.nanoTime() - start < 1_000_000_000L * duration) {
+            int attribute = rand.nextInt(b.A) + 1;
+            String value = randomAttributeValue(attribute, maxAi, rand);
+            Queries.query2_api(conn, attribute, value, b.A + 1, false);
+            qpsQ2++;
+        }
+
+        if (exportIndexUsage && indexed) {
+            appendPostgresIndexUsageStats(conn, indexUsageCsvPath, b.benchmarkName, variantPrefix + "_Q2");
+        }
+
+        if (indexed) {
+            b.qps_q1_v_api_index = qpsQ1 / duration;
+            b.qps_q2_v_api_index = qpsQ2 / duration;
+        } else {
+            b.qps_q1_v_api_no_index = qpsQ1 / duration;
+            b.qps_q2_v_api_no_index = qpsQ2 / duration;
+        }
+    }
+
+    private String randomAttributeValue(int attribute, int maxAi, Random rand) {
+        int intValue = rand.nextInt(maxAi) + 1;
+        return attribute % 2 == 0 ? Integer.toString(intValue) : "s" + intValue;
     }
 
     // ### PHASE 3 methods ###
@@ -819,97 +812,60 @@ public class Jenseits01 {
         conn.commit();
     }
 
-    public void runApiBenchmark(Benchmark b, int duration, boolean useIndex, boolean cluster) {
-        try {
-            runApiBenchmark(b, duration, useIndex, cluster, null, null);
-        } catch (SQLException | IOException e) {
-            throw new RuntimeException(e);
-        }
+    private static String sqlTextLiteral(String value) {
+        return "'" + value.replace("'", "''") + "'";
     }
 
-    public void runApiBenchmark(
-            Benchmark b,
-            int duration,
-            boolean useIndex,
-            boolean cluster,
-            String indexUsageCsvPath,
-            String variant
-    ) throws SQLException, IOException {
-        System.out.printf("Running API benchmark with H=%d, A=%d, S=%d (s=%.2f)\n", b.H, b.A, b.S, b.s);
-        try {
-            boolean exportIndexUsage = indexUsageCsvPath != null && !indexUsageCsvPath.isBlank();
-            Random rand = new Random();
-            int max_ai = Math.max(1, (int) Math.round(b.H * b.s / 5));
+    public void explainAnalyzeQ1API(String vTable, int oid) throws SQLException {
+        String sql = String.format("""
+                WITH %s,
+                selected AS (
+                    SELECT *
+                    FROM v_all
+                    WHERE object_oid = %d
+                )
+                SELECT %s
+                FROM selected
+                GROUP BY object_oid
+                ORDER BY object_oid
+                """, createApiVAll(vTable), oid, createApiPivotSelect(getVerticalColumns(vTable)));
+        explainAnalyze(conn, sql);
+    }
 
-            String hTable = "h";
-            String vTable = "v";
-            this.generate(b.H, b.s, b.A, hTable);
-            this.H2V(hTable, vTable);
+    public void explainAnalyzeQ2APIStr(String vTable, String key, String value) throws SQLException {
+        String sql = String.format("""
+                WITH matching_oids AS (
+                    SELECT DISTINCT vs.oid AS object_oid
+                    FROM %s_str AS vs
+                    WHERE vs.key = %s AND vs.value = %s
+                ),
+                %s
+                SELECT %s
+                FROM v_all
+                JOIN matching_oids USING (object_oid)
+                GROUP BY object_oid
+                ORDER BY object_oid
+                """, vTable, sqlTextLiteral(key), sqlTextLiteral(value),
+                createApiVAll(vTable), createApiPivotSelect(getVerticalColumns(vTable)));
+        explainAnalyze(conn, sql);
+    }
 
-            if (useIndex) {
-                this.createVerticalIndexes(vTable);
-            }
-
-            if (cluster) {
-                this.clusterIndex(vTable);
-            }
-
-            this.createApiFunctions(vTable);
-
-            b.storage_h = relationSizeBytes(this.conn, "public." + hTable);
-            b.storage_v =
-                    relationSizeBytes(this.conn, "public." + vTable + "_str") +
-                    relationSizeBytes(this.conn, "public." + vTable + "_int") +
-                    relationSizeBytes(this.conn, "public." + vTable + "_null");
-
-            if (exportIndexUsage) {
-                resetPostgresIndexUsageStats(conn);
-            }
-            long start = System.nanoTime();
-            double qps_q1_v_api = 0;
-            while(System.nanoTime() - start < 1_000_000_000L * duration) {
-                int oid = rand.nextInt(b.H) + 1;
-                Queries.query1_api(conn, oid, b.A + 1, false);
-                qps_q1_v_api++;
-            }
-            if (exportIndexUsage) {
-                appendPostgresIndexUsageStats(conn, indexUsageCsvPath, b.benchmarkName, variant + "_Q1");
-            }
-
-            if (cluster) {
-                b.qps_q1_v_api_optimized = (qps_q1_v_api / duration);
-            } else {
-                b.qps_q1_v_api = (qps_q1_v_api / duration);
-            }
-
-
-
-            if (exportIndexUsage) {
-                resetPostgresIndexUsageStats(conn);
-            }
-            start = System.nanoTime();
-            double qps_q2_v_api = 0;
-            while (System.nanoTime() - start < 1_000_000_000L * duration) {
-                int attr = rand.nextInt(b.A) + 1;
-                int ai_int_value = rand.nextInt(max_ai) + 1;
-                String ai_value = attr % 2 == 0 ? "" + ai_int_value : "s" + ai_int_value;
-                Queries.query2_api(conn, attr, ai_value, b.A + 1, false);
-                qps_q2_v_api++;
-            }
-            if (exportIndexUsage) {
-                appendPostgresIndexUsageStats(conn, indexUsageCsvPath, b.benchmarkName, variant + "_Q2");
-            }
-
-            if (cluster) {
-                b.qps_q2_v_api_optimized = (qps_q2_v_api / duration);
-            } else {
-                b.qps_q2_v_api = (qps_q2_v_api / duration);
-            }
-
-
-        } catch (Exception e) {
-            throw new RuntimeException(e);
-        }
+    public void explainAnalyzeQ2APIInt(String vTable, String key, int value) throws SQLException {
+        String sql = String.format("""
+                WITH matching_oids AS (
+                    SELECT DISTINCT vi.oid AS object_oid
+                    FROM %s_int AS vi
+                    WHERE vi.key = %s AND vi.value = %d
+                ),
+                %s
+                SELECT %s
+                FROM v_all
+                JOIN matching_oids USING (object_oid)
+                GROUP BY object_oid
+                ORDER BY object_oid
+                """, vTable, sqlTextLiteral(key), value,
+                createApiVAll(vTable), createApiPivotSelect(getVerticalColumns(vTable)));
+        explainAnalyze(conn, sql);
     }
 
     public static void main(String[] args) throws Exception {
@@ -917,6 +873,8 @@ public class Jenseits01 {
 
         Demo.phase1(db);
         Demo.phase2(db);
-        Demo.phase3(db, true,true);
+        Demo.phase3(db, false,true);
+
+        Demo.presentation1(db);
     }
 }

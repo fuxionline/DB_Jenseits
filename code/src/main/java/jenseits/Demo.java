@@ -4,6 +4,7 @@ import jenseits.setup.Utils;
 
 import java.io.IOException;
 import java.sql.SQLException;
+import java.sql.SQLOutput;
 import java.util.List;
 
 import static jenseits.Queries.query1_api;
@@ -60,35 +61,71 @@ public class Demo {
 
         // Compare query plans from phase 2 view queries and phase 3 API queries
         if (showQueryPlan) {
+
+
+            System.out.println("\n###############");
+            System.out.println("### Query 1 ###");
+            System.out.println("###############\n");
             // Query 1 plans:
+            System.out.println();
             System.out.println("### Query 1 plan for horizontal view: ###");
             explainAnalyze(db.conn, "SELECT * FROM h_qplan_view WHERE oid = 1");
 
+            System.out.println();
             System.out.println("### Query 1 plan for horizontal view optimized: ###");
             explainAnalyze(db.conn, "SELECT * FROM h_qplan_view_opt WHERE oid = 1");
 
+            System.out.println();
             System.out.println("### Query 1 plan for API function: ###");
             explainAnalyze(db.conn,"SELECT * FROM q_i(1)");
 
+            System.out.println();
+            System.out.println("### Query 1 inner plan for API function: ###");
+            db.explainAnalyzeQ1API("v_qplan", 1);
+
+            System.out.println("\n###############");
+            System.out.println("### Query 2 ###");
+            System.out.println("###############\n");
+
             // Query 2 plans:
+            System.out.println();
             System.out.println("### Query 2 plan for horizontal view: ###");
             explainAnalyze(db.conn,"SELECT oid FROM h_qplan_view WHERE a0001 = 's1'");
 
+            System.out.println();
             System.out.println("### Query 2 plan for horizontal view optimized: ###");
             explainAnalyze(db.conn,"SELECT oid FROM h_qplan_view_opt WHERE a0001 = 's1'");
 
+            System.out.println();
             System.out.println("### Query 2 plan for API function: ###");
             explainAnalyze(db.conn,"SELECT * FROM q_ii_str('a0001', 's1')");
+
+            System.out.println();
+            System.out.println("### Query 2 inner plan for API function (str): ###");
+            db.explainAnalyzeQ2APIStr("v_qplan", "a0001", "s1");
+
+            System.out.println();
+            System.out.println("### Query 2 inner plan for API function (int): ###");
+            db.explainAnalyzeQ2APIInt("v_qplan", "a0002", 1);
         }
 
         // Combined Benchmarks:
         if (createBenchmarks) {
-            int[] H = new int[]{1_000, 10_000, 100_000, 1_000_000};
-            int[] A = new int[]{5, 10, 15, 20};
+            int[] H = new int[]{1_000, 10_000, 100_000};
+            int[] A = new int[]{5, 10, 15};
             int[] i = new int[]{1, 2, 3, 4};
 
-            List<Benchmark> benchmarks = db.runCombinedBenchmarks(H, A, i, "benchmark_index_usage.csv");
-            printAndExportCSV("benchmark.csv", benchmarks);
+            List<Benchmark> benchmarks = db.runCombinedBenchmarks(H, A, i, null);
+            printAndExportCSV("benchmark.csv", benchmarks, Benchmark.ExportVariant.INDEXED);
+            printAndExportCSV("benchmark_noindex.csv", benchmarks, Benchmark.ExportVariant.NO_INDEX);
         }
+    }
+
+    public static void presentation1(Jenseits01 db) throws SQLException {
+        db.generate(10,0.8,8, "h_presentation");
+        printTableOrView(db.conn, "h_presentation");
+
+        db.generate(10,0.2,8, "h_presentation");
+        printTableOrView(db.conn, "h_presentation");
     }
 }
