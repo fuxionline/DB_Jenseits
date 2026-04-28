@@ -873,7 +873,7 @@ public class Jenseits01 {
 
         Demo.phase1(db);
         Demo.phase2(db);
-        Demo.phase3(db, false,true);
+        Demo.phase3(db, true,true);
 
         Demo.presentation1(db);
     }
